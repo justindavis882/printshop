@@ -967,6 +967,28 @@
 
     const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxjzqgdwF71xnJJWMmOZC4j4G-cT9KXqoRJnQ2-YCR7i_az3nWkq2SpCWuAl8ho1oa0/exec';
 
+    // Configure Firebase
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, collection, doc, setDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-pos-app';
+    const firebaseConfig = {
+      apiKey: "AIzaSyDuFg74Dvh8FydVdnvKlhShWTHq7SZASC0",
+      authDomain: "chaotic-commissary.firebaseapp.com",
+      projectId: "chaotic-commissary",
+      storageBucket: "chaotic-commissary.firebasestorage.app",
+      messagingSenderId: "282428310882",
+      appId: "1:282428310882:web:226ebc367cc69c296cd83b",
+      measurementId: "G-9S32HHN1Y2"
+    };
+    
+    const fbApp = initializeApp(firebaseConfig);
+    const fbAuth = getAuth(fbApp);
+    const fbDb = getFirestore(fbApp);
+    const receiptsRef = collection(fbDb, 'artifacts', appId, 'public', 'data', 'receipts');
+    signInAnonymously(fbAuth).catch(console.error);
+    
     const state = {
       mode: 'photo',
       isPdf: false,
@@ -1623,46 +1645,93 @@
         });
       },
       onApprove: function(data, actions) {
-        document.getElementById('checkoutStatus').textContent = 'Payment verified! Uploading 300 DPI files & PDFs to Google Drive...';
+        document.getElementById('checkoutStatus').textContent = 'Payment verified! Uploading 300 DPI files to Google Drive & syncing Fulfillment...';
         return actions.order.capture().then(async function(details) {
-          const orderId = 'ORD-' + Date.now().toString().slice(-6);
+          const orderId = 'PRT-' + Date.now().toString().slice(-6);
           const shipping = details.purchase_units[0].shipping;
           const addr = shipping
             ? `${shipping.address.address_line_1}\n${shipping.address.admin_area_2}, ${shipping.address.admin_area_1} ${shipping.address.postal_code}`
             : 'No shipping address provided';
 
-          // Strip preview thumbnails before sending payload so request stays lean
-          const cleanItems = state.cart.map(({ thumbData, ...rest }) => rest);
+          const customerName = shipping ? shipping.name.full_name : details.payer.name.given_name;
+          const customerEmail = details.payer.email_address;
 
-          const payload = {
+          // 1. Send full 300 DPI PNGs/PDFs to Google Drive via Apps Script
+          const cleanItems = state.cart.map(({ thumbData, ...rest }) => rest);
+          const drivePayload = {
             orderId: orderId,
             paypalOrderId: details.id,
             total: getTotals().grandTotal.toFixed(2),
-            customer: {
-              name: shipping ? shipping.name.full_name : details.payer.name.given_name,
-              email: details.payer.email_address,
-              address: addr
-            },
+            customer: { name: customerName, email: customerEmail, address: addr },
             items: cleanItems
           };
 
-          try {
-            await fetch(APPS_SCRIPT_URL, {
-              method: 'POST',
-              mode: 'no-cors',
-              headers: { 'Content-Type': 'text/plain' },
-              body: JSON.stringify(payload)
-            });
+          let driveFolderUrl = '';
+          let savedFiles = [];
 
+          try {
+            const res = await fetch(APPS_SCRIPT_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify(drivePayload)
+            });
+            const driveResult = await res.json();
+            if (driveResult.status === 'success') {
+              driveFolderUrl = driveResult.folderUrl || '';
+              savedFiles = driveResult.files || [];
+            }
+          } catch (driveErr) {
+            console.warn('Drive response read fallback:', driveErr);
+          }
+
+          // 2. Save lightweight metadata-only order to Firestore (0 KB file storage used!)
+          const { subtotal, shipping: shipCost, grandTotal } = getTotals();
+          const totalPrints = state.cart.reduce((s, i) => s + i.qty, 0);
+          const dueTime = new Date();
+          dueTime.setMinutes(dueTime.getMinutes() + Math.max(15, totalPrints * 5));
+
+          const firestoreItems = state.cart.map((item, idx) => ({
+            sku: `${item.type}-${item.specs}`,
+            name: `${item.type} (${item.specs.replace(/_/g, ' ')})${item.pageCount > 1 ? ` • ${item.pageCount} pgs` : ''}`,
+            price: item.unitPrice,
+            qty: item.qty,
+            driveFileUrl: savedFiles[idx]?.url || ''
+          }));
+
+          const firestoreOrder = {
+            timestamp: serverTimestamp(),
+            type: 'print_order',
+            fulfillmentMethod: 'shipping',
+            status: 'pending_pickup',
+            customer: { name: customerName, phone: '', email: customerEmail },
+            shippingAddress: shipping ? {
+              street: shipping.address.address_line_1 || '',
+              apt: shipping.address.address_line_2 || '',
+              city: shipping.address.admin_area_2 || '',
+              state: shipping.address.admin_area_1 || '',
+              zip: shipping.address.postal_code || ''
+            } : null,
+            driveFolderUrl: driveFolderUrl,
+            items: firestoreItems,
+            subtotal: subtotal,
+            shippingCost: shipCost,
+            total: grandTotal,
+            pickupTime: dueTime.toISOString(),
+            payments: [{ method: 'PAYPAL', amount: grandTotal, meta: details.id }]
+          };
+
+          try {
+            await setDoc(doc(receiptsRef, orderId), firestoreOrder);
             document.getElementById('checkoutStatus').textContent = '';
             document.getElementById('confOrderNum').textContent = orderId;
             document.getElementById('orderSuccessBox').style.display = 'block';
             state.cart = [];
             renderCart();
-            showToast('Order ' + orderId + ' placed!');
-          } catch (err) {
-            document.getElementById('checkoutStatus').textContent = 'Payment complete, network hiccup on upload. Save PayPal ID: ' + details.id;
-            showToast('Upload hiccup—save your PayPal ID', true);
+            showToast('Order ' + orderId + ' synced to Drive & Fulfillment!');
+          } catch (fbErr) {
+            console.error(fbErr);
+            document.getElementById('checkoutStatus').textContent = 'Files uploaded to Drive, Firestore sync hiccup. PayPal ID: ' + details.id;
+            showToast('Save PayPal ID: ' + details.id, true);
           }
         });
       }
